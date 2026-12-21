@@ -38,6 +38,7 @@ import {
   windowsOnDisplay,
   type Capture
 } from './capture'
+import { launchAgentEnabled, setLaunchAgent } from './loginItem'
 import { uploadImage } from './uploader'
 import {
   createSettingsWindow,
@@ -454,9 +455,27 @@ function registerIpc(): void {
 
 // --- Lifecycle -------------------------------------------------------------
 
-// Login items only make sense for the installed app; in dev macOS refuses them.
+// Login items only make sense for the installed app (in dev they would start
+// the bare Electron binary). macOS uses a LaunchAgent, see loginItem.ts.
 function syncLoginItem(openAtLogin: boolean): void {
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin })
+  if (!app.isPackaged) return
+  try {
+    if (process.platform === 'darwin') setLaunchAgent(openAtLogin)
+    else app.setLoginItemSettings({ openAtLogin })
+  } catch (err) {
+    devLog(`open at login: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// On macOS the LaunchAgent file is the source of truth: the install script
+// may have created it, so reflect it in the settings instead of removing it.
+function loginItemAtStartup(settings: Settings): Settings {
+  if (app.isPackaged && process.platform === 'darwin' && launchAgentEnabled() !== settings.launchAtLogin) {
+    settings = saveSettings({ ...settings, launchAtLogin: launchAgentEnabled() })
+  }
+  syncLoginItem(settings.launchAtLogin)
+  devLog(`open at login: ${settings.launchAtLogin ? 'on' : 'off'}`)
+  return settings
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -472,9 +491,8 @@ if (!app.requestSingleInstanceLock()) {
     app.dock?.hide()
     registerIpc()
     buildTray()
-    const settings = getSettings()
+    const settings = loginItemAtStartup(getSettings())
     registerShortcuts(settings)
-    syncLoginItem(settings.launchAtLogin)
     // Have the capture windows loaded before the first shortcut press.
     prepareCaptureWindow('overlay')
     prepareCaptureWindow('editor')

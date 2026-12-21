@@ -63,5 +63,33 @@ sleep 1
 pkill -f "$APP/Contents/MacOS/" >/dev/null 2>&1 || true
 rm -rf "$APP"
 cp -R dist/mac*/"Snapshot Studio.app" /Applications/
+
+# Start at login. macOS refuses Electron's own login item for an app signed
+# with a local certificate, so use a per-user LaunchAgent (the app manages the
+# same file from Settings → Launch at login; see src/main/loginItem.ts).
+AGENT="$HOME/Library/LaunchAgents/com.snapshotstudio.app.launcher.plist"
+mkdir -p "$(dirname "$AGENT")"
+cat > "$AGENT" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.snapshotstudio.app.launcher</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-a</string>
+    <string>$APP</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.snapshotstudio.app</string>
+</dict>
+</plist>
+PLIST
+echo "• Starts at login (turn off in Settings → Launch at login)"
+
 open "$APP"
 echo "• Done. Snapshot Studio is running in the menu bar."
