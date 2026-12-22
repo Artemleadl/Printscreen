@@ -11,6 +11,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   shell,
   Tray
 } from 'electron'
@@ -135,6 +136,22 @@ function watchProcesses(): void {
     })
   })
   app.on('child-process-gone', (_e, details) => devLog(`${details.type} process gone (${details.reason})`))
+  // Why the app stopped: a normal quit (menu, ⌘Q, logout) is logged here; a
+  // crash leaves no line, and a macOS crash report instead.
+  app.on('before-quit', () => devLog('quitting'))
+  // A menu-bar app must not die on one bad error: log it and keep running.
+  process.on('uncaughtException', (err) => devLog(`uncaught error: ${err.stack ?? err.message}`))
+  process.on('unhandledRejection', (reason) =>
+    devLog(`unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`)
+  )
+}
+
+// Sleep and wake, to tell apart problems that only follow them.
+function watchPower(): void {
+  powerMonitor.on('suspend', () => devLog('system going to sleep'))
+  powerMonitor.on('resume', () => devLog('system woke up'))
+  powerMonitor.on('lock-screen', () => devLog('screen locked'))
+  powerMonitor.on('unlock-screen', () => devLog('screen unlocked'))
 }
 
 function logTiming(event: string, since: number): void {
@@ -487,6 +504,7 @@ if (!app.requestSingleInstanceLock()) {
   watchProcesses()
   app.whenReady().then(() => {
     devLog(`started ${app.getVersion()} on ${process.platform} ${process.getSystemVersion()}`)
+    watchPower()
     // Menu-bar utility: keep it out of the Dock and app switcher.
     app.dock?.hide()
     registerIpc()
