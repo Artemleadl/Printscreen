@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { writeFile, mkdir } from 'node:fs/promises'
+import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import {
   app,
   BrowserWindow,
@@ -10,6 +11,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   shell,
   Tray
 } from 'electron'
@@ -29,6 +31,7 @@ import {
   captureCursorDisplay,
   cropCapture,
   hasScreenAccess,
+  isBlankCapture,
   listWindows,
   registerForScreenAccess,
   screenAccessStatus,
@@ -36,6 +39,7 @@ import {
   windowsOnDisplay,
   type Capture
 } from './capture'
+import { launchAgentEnabled, setLaunchAgent } from './loginItem'
 import { uploadImage } from './uploader'
 import {
   createSettingsWindow,
@@ -60,6 +64,10 @@ const drawnWaiters = new Map<number, (drawn: boolean) => void>()
 // it is sent the capture: receiving and drawing a multi-MB image keeps its
 // renderer busy and would hold that frame back (measured: ~0.4s later).
 const OVERLAY_FIRST_FRAME_MS = 100
+
+// An all-black grab is retried this many times, this far apart.
+const BLANK_RETRIES = 2
+const BLANK_RETRY_DELAY_MS = 150
 
 function dataUrlToBuffer(dataUrl: string): Buffer {
   const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '')
@@ -88,9 +96,62 @@ function notify(title: string, body = ''): void {
 
 // --- Capture orchestration -------------------------------------------------
 
-// Dev-only log of what capture does and where its time goes on this machine.
+// Log of what capture does and where its time goes: printed in development,
+// and always appended to ~/Library/Logs/snapshot-studio/main.log (the app's
+// logs folder elsewhere), so a problem on someone's machine can be read back.
+let logFile: string | null = null
 function devLog(message: string): void {
   if (!app.isPackaged) console.log(`[capture] ${message}`)
+  try {
+    if (!logFile) {
+      const dir = app.getPath('logs')
+      mkdirSync(dir, { recursive: true })
+      logFile = join(dir, 'main.log')
+      // Start over once it grows past 1 MB.
+      try {
+        if (statSync(logFile).size > 1_000_000) writeFileSync(logFile, '')
+      } catch {
+        // No log yet.
+      }
+    }
+    appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`)
+  } catch {
+    // Logging must never break capture.
+  }
+}
+
+// Record renderer and helper-process failures, and never leave a broken
+// overlay covering the screen: it would block every click.
+function watchProcesses(): void {
+  app.on('web-contents-created', (_e, wc) => {
+    wc.on('render-process-gone', (_ev, details) => {
+      devLog(`renderer gone (${details.reason}, exit ${details.exitCode}): ${wc.getURL()}`)
+      const win = BrowserWindow.fromWebContents(wc)
+      if (win && win === overlayWindow) win.destroy()
+    })
+    wc.on('did-fail-load', (_ev, code, description, url) => devLog(`load failed ${code} ${description}: ${url}`))
+    wc.on('preload-error', (_ev, path, error) => devLog(`preload error in ${path}: ${error.message}`))
+    wc.on('console-message', (details) => {
+      if (details.level === 'error') devLog(`renderer error: ${details.message} (${details.sourceId}:${details.lineNumber})`)
+    })
+  })
+  app.on('child-process-gone', (_e, details) => devLog(`${details.type} process gone (${details.reason})`))
+  // Why the app stopped: a normal quit (menu, ⌘Q, logout) is logged here; a
+  // crash leaves no line, and a macOS crash report instead.
+  app.on('before-quit', () => devLog('quitting'))
+  // A menu-bar app must not die on one bad error: log it and keep running.
+  process.on('uncaughtException', (err) => devLog(`uncaught error: ${err.stack ?? err.message}`))
+  process.on('unhandledRejection', (reason) =>
+    devLog(`unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`)
+  )
+}
+
+// Sleep and wake, to tell apart problems that only follow them.
+function watchPower(): void {
+  powerMonitor.on('suspend', () => devLog('system going to sleep'))
+  powerMonitor.on('resume', () => devLog('system woke up'))
+  powerMonitor.on('lock-screen', () => devLog('screen locked'))
+  powerMonitor.on('unlock-screen', () => devLog('screen unlocked'))
 }
 
 function logTiming(event: string, since: number): void {
@@ -166,6 +227,13 @@ async function openOverlay(capture: Capture, since: number): Promise<void> {
     if (overlayWindow === win) overlayWindow = null
   })
   win.setBounds(capture.display.bounds)
+  // Esc closes the overlay even when it never got keyboard focus.
+  const escape = (): void => {
+    if (!win.isDestroyed()) win.close()
+  }
+  if (globalShortcut.register('Escape', escape)) {
+    win.on('closed', () => globalShortcut.unregister('Escape'))
+  }
   // Show it right away — its dimming and crosshair are already painted, and
   // the frozen image matches what's on screen, so it can fill in underneath a
   // moment later. Take focus only after that, so the app below doesn't
@@ -187,14 +255,16 @@ const SCREEN_RECORDING_SETTINGS_URL =
 
 // Without Screen Recording access macOS returns only the wallpaper, so tell
 // the user how to fix it instead of opening a useless capture.
-async function showScreenAccessHelp(): Promise<void> {
+async function showScreenAccessHelp(blank = false): Promise<void> {
   // Make sure the app is listed in System Settings before sending the user there.
   await registerForScreenAccess()
   const { response } = await dialog.showMessageBox({
     type: 'warning',
     message: 'Snapshot Studio needs Screen Recording permission',
-    detail:
-      'Open System Settings → Privacy & Security → Screen Recording, enable Snapshot Studio, then restart the app.',
+    detail: blank
+      ? 'macOS returned a black screen. Open System Settings → Privacy & Security → Screen Recording, ' +
+        'turn Snapshot Studio off and on again (or remove it with − and add it back), then restart the app.'
+      : 'Open System Settings → Privacy & Security → Screen Recording, enable Snapshot Studio, then restart the app.',
     buttons: ['Open System Settings', 'Cancel'],
     defaultId: 0,
     cancelId: 1
@@ -223,9 +293,25 @@ async function startCapture(mode: CaptureMode): Promise<void> {
     // The overlay's window mode needs the window layout as it was at the
     // shortcut, so list windows alongside the grab.
     const windows = mode === 'region' ? listWindows() : undefined
-    const capture: Capture = { ...(await captureCursorDisplay()), windows }
+    let capture: Capture = { ...(await captureCursorDisplay()), windows }
+    // macOS now and then hands back an all-black frame (seen right after the
+    // Mac wakes or a display changes); grab again before giving up.
+    let blank = isBlankCapture(capture.image)
+    for (let retry = 1; retry <= BLANK_RETRIES && blank; retry++) {
+      devLog(`${mode}: capture is blank, retry ${retry}`)
+      await new Promise((resolve) => setTimeout(resolve, BLANK_RETRY_DELAY_MS))
+      capture = { ...(await captureCursorDisplay()), windows }
+      blank = isBlankCapture(capture.image)
+    }
     if (seq !== captureSeq) return
     logTiming(`${mode}: screen grabbed`, started)
+    // Still black on macOS: it is withholding the screen. Don't cover the
+    // display with it; explain how to fix the permission instead.
+    if (blank && process.platform === 'darwin') {
+      devLog(`${mode}: capture still blank, Screen Recording access not in effect`)
+      await showScreenAccessHelp(true)
+      return
+    }
     if (mode === 'fullscreen') await finishCapture(capture, started)
     else await openOverlay(capture, started)
   } catch (err) {
@@ -386,9 +472,27 @@ function registerIpc(): void {
 
 // --- Lifecycle -------------------------------------------------------------
 
-// Login items only make sense for the installed app; in dev macOS refuses them.
+// Login items only make sense for the installed app (in dev they would start
+// the bare Electron binary). macOS uses a LaunchAgent, see loginItem.ts.
 function syncLoginItem(openAtLogin: boolean): void {
-  if (app.isPackaged) app.setLoginItemSettings({ openAtLogin })
+  if (!app.isPackaged) return
+  try {
+    if (process.platform === 'darwin') setLaunchAgent(openAtLogin)
+    else app.setLoginItemSettings({ openAtLogin })
+  } catch (err) {
+    devLog(`open at login: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+// On macOS the LaunchAgent file is the source of truth: the install script
+// may have created it, so reflect it in the settings instead of removing it.
+function loginItemAtStartup(settings: Settings): Settings {
+  if (app.isPackaged && process.platform === 'darwin' && launchAgentEnabled() !== settings.launchAtLogin) {
+    settings = saveSettings({ ...settings, launchAtLogin: launchAgentEnabled() })
+  }
+  syncLoginItem(settings.launchAtLogin)
+  devLog(`open at login: ${settings.launchAtLogin ? 'on' : 'off'}`)
+  return settings
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -397,14 +501,16 @@ if (!app.requestSingleInstanceLock()) {
   console.log('Snapshot Studio is already running — quit it from the menu bar (◉ → Quit) first.')
   app.quit()
 } else {
+  watchProcesses()
   app.whenReady().then(() => {
+    devLog(`started ${app.getVersion()} on ${process.platform} ${process.getSystemVersion()}`)
+    watchPower()
     // Menu-bar utility: keep it out of the Dock and app switcher.
     app.dock?.hide()
     registerIpc()
     buildTray()
-    const settings = getSettings()
+    const settings = loginItemAtStartup(getSettings())
     registerShortcuts(settings)
-    syncLoginItem(settings.launchAtLogin)
     // Have the capture windows loaded before the first shortcut press.
     prepareCaptureWindow('overlay')
     prepareCaptureWindow('editor')

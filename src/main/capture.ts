@@ -132,6 +132,26 @@ export function cropCapture({ display, image }: Capture, rect: SelectionRect): N
   })
 }
 
+// True when the capture is (practically) all black. macOS hands back such an
+// image when Screen Recording access isn't in effect for this build, and now
+// and then for a single grab. Samples a grid of pixels, so a dark but real
+// screen (menu bar text, icons) isn't mistaken for it.
+export function isBlankCapture(image: NativeImage): boolean {
+  const { width, height } = image.getSize()
+  if (!width || !height) return true
+  const bitmap = image.toBitmap()
+  const stride = height > 1 ? (bitmap.length - width * 4) / (height - 1) : width * 4
+  const steps = 64
+  for (let j = 0; j < steps; j++) {
+    const y = Math.floor(((j + 0.5) * height) / steps)
+    for (let i = 0; i < steps; i++) {
+      const o = y * stride + Math.floor(((i + 0.5) * width) / steps) * 4
+      if (bitmap[o] > 8 || bitmap[o + 1] > 8 || bitmap[o + 2] > 8) return false
+    }
+  }
+  return true
+}
+
 // Raw pixels for a renderer window: a straight copy of the bitmap, far cheaper
 // than encoding a PNG in main and decoding it again in the renderer.
 export function toRawImage(image: NativeImage): RawImage {

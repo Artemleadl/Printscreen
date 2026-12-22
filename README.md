@@ -50,7 +50,7 @@ Go to **System Settings → Privacy & Security → Screen Recording**, find **El
 npm run install:mac
 ```
 
-Builds the app, replaces `/Applications/Snapshot Studio.app` and starts it. Run the same command after every update.
+Builds the app, replaces `/Applications/Snapshot Studio.app` and starts it. Run the same command after every update. It also makes the app start at login (turn this off in Settings → **Launch at login**).
 
 The first run creates a local code-signing certificate, **Snapshot Studio Local**, in your login keychain. Every build is signed with it, so macOS keeps the Screen Recording permission across updates: you grant it once. On that first run:
 
@@ -177,7 +177,7 @@ env -u ELECTRON_RUN_AS_NODE npm run dev
 npm run install:mac
 ```
 
-Собирает приложение, заменяет `/Applications/Snapshot Studio.app` и запускает его. После каждого обновления — та же команда.
+Собирает приложение, заменяет `/Applications/Snapshot Studio.app` и запускает его. После каждого обновления — та же команда. Заодно включает автозапуск при входе в систему (выключается в Settings → **Launch at login**).
 
 При первом запуске создаётся локальный сертификат подписи **Snapshot Studio Local** в связке ключей «Вход». Им подписывается каждая сборка, поэтому macOS сохраняет разрешение «Запись экрана» между обновлениями: выдать его нужно один раз. В первый раз:
 
